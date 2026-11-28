@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -34,7 +34,11 @@ use crate::durable_fs::{DurableFileSystem, DurableFsError};
 use crate::process::CancellationToken;
 
 pub const ADMISSION_SCHEMA_VERSION: &str = "1.0";
-pub const ADMISSION_STATUS_SCHEMA_VERSION: &str = "2.0";
+pub const ADMISSION_STATUS_SCHEMA_VERSION: &str = "2.1";
+/// Environment variable naming an explicit, operator-provisioned coordinator root.
+pub const ADMISSION_ROOT_ENV: &str = "CCP_ADMISSION_ROOT";
+/// Command-line option naming an explicit, operator-provisioned coordinator root.
+pub const ADMISSION_ROOT_FLAG: &str = "--admission-root";
 pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const DEFAULT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_QUEUE_TICKETS: usize = 1024;
@@ -93,9 +97,45 @@ impl AdmissionDeadline {
     }
 }
 
+/// Where the coordinator root in use was selected from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRootSource {
+    PlatformDefault,
+    Environment,
+    Cli,
+}
+
+impl AdmissionRootSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlatformDefault => "platform_default",
+            Self::Environment => "environment",
+            Self::Cli => "cli",
+        }
+    }
+
+    const fn is_explicit(self) -> bool {
+        !matches!(self, Self::PlatformDefault)
+    }
+
+    const fn origin_name(self) -> &'static str {
+        match self {
+            Self::PlatformDefault => "platform default",
+            Self::Environment => ADMISSION_ROOT_ENV,
+            Self::Cli => ADMISSION_ROOT_FLAG,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdmissionStatusV1 {
     pub schema_version: String,
+    /// One of `platform_default`, `environment` or `cli`.
+    pub root_source: String,
+    /// The coordinator root; reported only for an explicit root, because the
+    /// platform default lives under the user's profile and status stays
+    /// path-free for it.
+    pub root: Option<String>,
     pub active: bool,
     pub queue_count: usize,
     pub ticket_ids: Vec<String>,
@@ -372,6 +412,7 @@ impl Drop for ReconciliationApplyLocks {
 #[derive(Debug, Clone)]
 pub struct AdmissionCoordinator {
     root: PathBuf,
+    source: AdmissionRootSource,
     #[cfg(test)]
     reconciliation_test_controls: std::sync::Arc<ReconciliationTestControls>,
 }
@@ -381,17 +422,58 @@ impl AdmissionCoordinator {
     fn test_at(root: PathBuf) -> Self {
         Self {
             root,
+            source: AdmissionRootSource::PlatformDefault,
             reconciliation_test_controls: std::sync::Arc::new(ReconciliationTestControls::default()),
         }
     }
 
+    /// Selects the coordinator root without a command-line override:
+    /// `CCP_ADMISSION_ROOT`, then the platform default.
     pub fn platform() -> Result<Self, AdmissionError> {
-        let root = platform_root()?;
-        Self::at(root)
+        Self::select(None)
     }
 
+    /// Like [`Self::platform`], also rejecting a root that is the repository
+    /// or one of its descendants.
     pub fn platform_for(repository: &Path) -> Result<Self, AdmissionError> {
-        let coordinator = Self::platform()?;
+        Self::select_for(repository, None)
+    }
+
+    /// Selects the coordinator root: `cli_root`, then `CCP_ADMISSION_ROOT`,
+    /// then the platform default.
+    pub fn select(cli_root: Option<&OsStr>) -> Result<Self, AdmissionError> {
+        Self::select_with(cli_root, &|name| std::env::var_os(name))
+    }
+
+    /// Like [`Self::select`], also rejecting a root that is the repository
+    /// or one of its descendants.
+    pub fn select_for(repository: &Path, cli_root: Option<&OsStr>) -> Result<Self, AdmissionError> {
+        Self::select_for_with(repository, cli_root, &|name| std::env::var_os(name))
+    }
+
+    /// [`Self::select`] with an injected environment lookup.
+    pub fn select_with(
+        cli_root: Option<&OsStr>,
+        lookup: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, AdmissionError> {
+        if let Some(value) = cli_root {
+            return Self::explicit(value, AdmissionRootSource::Cli);
+        }
+        if let Some(value) = lookup(ADMISSION_ROOT_ENV) {
+            return Self::explicit(&value, AdmissionRootSource::Environment);
+        }
+        let mut coordinator = Self::at(platform_root()?)?;
+        coordinator.source = AdmissionRootSource::PlatformDefault;
+        Ok(coordinator)
+    }
+
+    /// [`Self::select_for`] with an injected environment lookup.
+    pub fn select_for_with(
+        repository: &Path,
+        cli_root: Option<&OsStr>,
+        lookup: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, AdmissionError> {
+        let coordinator = Self::select_with(cli_root, lookup)?;
         let repository = canonicalize_existing_prefix(repository)?;
         if coordinator.root == repository || coordinator.root.starts_with(&repository) {
             return Err(AdmissionError::UnsafePath(
@@ -401,10 +483,24 @@ impl AdmissionCoordinator {
         Ok(coordinator)
     }
 
+    fn explicit(value: &OsStr, source: AdmissionRootSource) -> Result<Self, AdmissionError> {
+        if value.is_empty() {
+            return Err(AdmissionError::ExplicitRootEmpty(source.origin_name()));
+        }
+        let root = validate_explicit_root(Path::new(value))?;
+        Ok(Self {
+            root,
+            source,
+            #[cfg(test)]
+            reconciliation_test_controls: std::sync::Arc::new(ReconciliationTestControls::default()),
+        })
+    }
+
     pub fn at(root: PathBuf) -> Result<Self, AdmissionError> {
         let root = validate_root_candidate(&root)?;
         Ok(Self {
             root,
+            source: AdmissionRootSource::PlatformDefault,
             #[cfg(test)]
             reconciliation_test_controls: std::sync::Arc::new(ReconciliationTestControls::default()),
         })
@@ -412,6 +508,33 @@ impl AdmissionCoordinator {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn root_source(&self) -> AdmissionRootSource {
+        self.source
+    }
+
+    /// True when no coordinator state exists yet. An explicit root is
+    /// provisioned by the operator, so an existing empty directory counts as
+    /// uninitialised; the default root keeps its original semantics.
+    fn uninitialised(&self) -> Result<bool, AdmissionError> {
+        if !self.root_exists()? {
+            return Ok(true);
+        }
+        if !self.source.is_explicit() {
+            return Ok(false);
+        }
+        let mut entries = fs::read_dir(&self.root).map_err(|source| AdmissionError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        Ok(entries.next().is_none())
+    }
+
+    fn reported_root(&self) -> Option<String> {
+        self.source
+            .is_explicit()
+            .then(|| self.root.to_string_lossy().into_owned())
     }
 
     #[cfg(test)]
@@ -618,8 +741,8 @@ impl AdmissionCoordinator {
     ) -> Result<AdmissionStatusV1, AdmissionError> {
         let deadline = AdmissionDeadline::from_timeout(timeout)?;
         deadline.check(cancellation)?;
-        if !self.root_exists()? {
-            return Ok(empty_status());
+        if self.uninitialised()? {
+            return Ok(self.empty_status());
         }
         if !self.valid_owner_marker_exists()? {
             return Err(AdmissionError::ForeignOwner(self.root.join(OWNER_FILE)));
@@ -642,6 +765,8 @@ impl AdmissionCoordinator {
             .collect();
         Ok(AdmissionStatusV1 {
             schema_version: ADMISSION_STATUS_SCHEMA_VERSION.to_owned(),
+            root_source: self.source.as_str().to_owned(),
+            root: self.reported_root(),
             active,
             queue_count: ticket_ids.len(),
             ticket_ids,
@@ -658,7 +783,7 @@ impl AdmissionCoordinator {
     ) -> Result<AdmissionReconciliationReportV1, AdmissionReconciliationError> {
         let deadline = AdmissionDeadline::from_timeout(timeout)?;
         deadline.check(cancellation)?;
-        if !self.root_exists()? {
+        if self.uninitialised()? {
             return Ok(AdmissionReconciliationReportV1 {
                 schema_version: "1.0".to_owned(),
                 mode: AdmissionReconciliationModeV1::Preview,
@@ -809,7 +934,7 @@ impl AdmissionCoordinator {
         {
             return Err(AdmissionReconciliationError::Blocked("malformed_target"));
         }
-        if !self.root_exists()? {
+        if self.uninitialised()? {
             return Err(AdmissionReconciliationError::Blocked("unknown_target"));
         }
         if !self.valid_owner_marker_exists()? {
@@ -2167,29 +2292,33 @@ impl Drop for TicketReservation {
     }
 }
 
-fn empty_status() -> AdmissionStatusV1 {
-    AdmissionStatusV1 {
-        schema_version: ADMISSION_STATUS_SCHEMA_VERSION.to_owned(),
-        active: false,
-        queue_count: 0,
-        ticket_ids: Vec::new(),
-        slot: AdmissionLockStatusV1 {
-            kind: "slot_lock".to_owned(),
-            state: "free".to_owned(),
-            owner_run_id: None,
-            acquired_at_unix_seconds: None,
-            heartbeat_at_unix_seconds: None,
-            lease_state: "absent".to_owned(),
-        },
-        queue_lock: AdmissionLockStatusV1 {
-            kind: "queue_lock".to_owned(),
-            state: "free".to_owned(),
-            owner_run_id: None,
-            acquired_at_unix_seconds: None,
-            heartbeat_at_unix_seconds: None,
-            lease_state: "not_applicable".to_owned(),
-        },
-        process_visibility_note: PROCESS_VISIBILITY_NOTE.to_owned(),
+impl AdmissionCoordinator {
+    fn empty_status(&self) -> AdmissionStatusV1 {
+        AdmissionStatusV1 {
+            schema_version: ADMISSION_STATUS_SCHEMA_VERSION.to_owned(),
+            root_source: self.source.as_str().to_owned(),
+            root: self.reported_root(),
+            active: false,
+            queue_count: 0,
+            ticket_ids: Vec::new(),
+            slot: AdmissionLockStatusV1 {
+                kind: "slot_lock".to_owned(),
+                state: "free".to_owned(),
+                owner_run_id: None,
+                acquired_at_unix_seconds: None,
+                heartbeat_at_unix_seconds: None,
+                lease_state: "absent".to_owned(),
+            },
+            queue_lock: AdmissionLockStatusV1 {
+                kind: "queue_lock".to_owned(),
+                state: "free".to_owned(),
+                owner_run_id: None,
+                acquired_at_unix_seconds: None,
+                heartbeat_at_unix_seconds: None,
+                lease_state: "not_applicable".to_owned(),
+            },
+            process_visibility_note: PROCESS_VISIBILITY_NOTE.to_owned(),
+        }
     }
 }
 
@@ -2575,6 +2704,70 @@ fn validate_root_candidate(path: &Path) -> Result<PathBuf, AdmissionError> {
     Ok(resolved)
 }
 
+/// Validates an operator-provisioned coordinator root. It applies every rule of
+/// [`validate_root_candidate`] and additionally requires the directory to
+/// exist already, to be reparse-point free on Windows, and not to be
+/// world-writable on Unix. Nothing is created here.
+fn validate_explicit_root(path: &Path) -> Result<PathBuf, AdmissionError> {
+    let resolved = validate_root_candidate(path)?;
+    reject_reparse_components(path)?;
+    let metadata = match fs::symlink_metadata(&resolved) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(AdmissionError::ExplicitRootMissing);
+        }
+        Err(source) => {
+            return Err(AdmissionError::Io {
+                path: resolved,
+                source,
+            });
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(AdmissionError::ExplicitRootNotDirectory);
+    }
+    #[cfg(unix)]
+    if metadata.mode() & 0o002 != 0 {
+        return Err(AdmissionError::ExplicitRootWorldWritable);
+    }
+    Ok(resolved)
+}
+
+/// Windows junctions and other reparse points: `std` reports only name
+/// surrogates as links, so check the raw attribute on every existing component.
+#[cfg(windows)]
+fn reject_reparse_components(path: &Path) -> Result<(), AdmissionError> {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                return Err(AdmissionError::ExplicitRootReparsePoint);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(AdmissionError::Io {
+                    path: current,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reject_reparse_components(_path: &Path) -> Result<(), AdmissionError> {
+    Ok(())
+}
+
 fn reject_symlink_components(path: &Path) -> Result<(), AdmissionError> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -2638,6 +2831,12 @@ pub enum AdmissionError {
     Cancelled,
     QueueFull,
     UnsafePath(&'static str),
+    /// Explicit root value was empty; carries the option or variable name.
+    ExplicitRootEmpty(&'static str),
+    ExplicitRootMissing,
+    ExplicitRootNotDirectory,
+    ExplicitRootWorldWritable,
+    ExplicitRootReparsePoint,
     UnsafeLayout(PathBuf),
     ForeignOwner(PathBuf),
     ForeignTicket(PathBuf),
@@ -2650,8 +2849,14 @@ pub enum AdmissionError {
     Clock,
     CurrentDirectory(io::Error),
     ReadDir(io::Error),
-    Io { path: PathBuf, source: io::Error },
-    Lock { path: PathBuf, source: io::Error },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Lock {
+        path: PathBuf,
+        source: io::Error,
+    },
     Json(serde_json::Error),
 }
 
@@ -2663,6 +2868,11 @@ impl AdmissionError {
             Self::NoPersistentDefault
             | Self::InvalidTimeout
             | Self::UnsafePath(_)
+            | Self::ExplicitRootEmpty(_)
+            | Self::ExplicitRootMissing
+            | Self::ExplicitRootNotDirectory
+            | Self::ExplicitRootWorldWritable
+            | Self::ExplicitRootReparsePoint
             | Self::UnsafeLayout(_)
             | Self::ForeignOwner(_)
             | Self::ForeignTicket(_)
@@ -2694,6 +2904,21 @@ impl fmt::Display for AdmissionError {
             Self::Cancelled => formatter.write_str("admission wait was cancelled"),
             Self::QueueFull => formatter.write_str("admission queue is full"),
             Self::UnsafePath(message) => formatter.write_str(message),
+            Self::ExplicitRootEmpty(origin) => {
+                write!(formatter, "explicit admission root from {origin} is empty")
+            }
+            Self::ExplicitRootMissing => formatter.write_str(
+                "explicit admission root does not exist and is never created implicitly",
+            ),
+            Self::ExplicitRootNotDirectory => {
+                formatter.write_str("explicit admission root is not a directory")
+            }
+            Self::ExplicitRootWorldWritable => {
+                formatter.write_str("explicit admission root is world-writable")
+            }
+            Self::ExplicitRootReparsePoint => {
+                formatter.write_str("explicit admission root traverses a reparse point")
+            }
             Self::UnsafeLayout(path) => write!(
                 formatter,
                 "unsafe admission coordinator layout at {}",
@@ -4794,9 +5019,11 @@ mod tests {
 
     #[test]
     fn status_schema_contains_only_bounded_safe_fields() {
-        let status = empty_status();
+        let status = coordinator("empty-status-schema").empty_status();
         let value = serde_json::to_value(status).expect("status JSON");
-        assert_eq!(value.as_object().expect("object").len(), 7);
+        assert_eq!(value.as_object().expect("object").len(), 9);
+        assert_eq!(value["root_source"], "platform_default");
+        assert!(value["root"].is_null());
         assert!(value.get("ticket_ids").expect("ticket ids").is_array());
         assert!(value.get("slot").expect("slot").is_object());
         assert!(value.get("queue_lock").expect("queue lock").is_object());
@@ -4807,6 +5034,301 @@ mod tests {
                 .is_string()
         );
         assert!(value.to_string().find("/").is_none());
+    }
+
+    // --- explicit admission root selection -------------------------------
+
+    static EXPLICIT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    /// A scratch directory that is neither temporary nor under the current
+    /// directory, so the existing root rules accept it.
+    fn explicit_scratch() -> PathBuf {
+        let base = fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+            .expect("manifest directory")
+            .parent()
+            .expect("manifest parent")
+            .to_path_buf()
+            .join(format!(
+                ".ccp-admission-explicit-{}-{}",
+                std::process::id(),
+                EXPLICIT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+        fs::create_dir_all(&base).expect("scratch directory");
+        base
+    }
+
+    fn provisioned_root(scratch: &Path) -> PathBuf {
+        let root = scratch.join("shared-root");
+        fs::create_dir(&root).expect("provision root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("root mode");
+        }
+        root
+    }
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    #[test]
+    fn explicit_root_precedence_is_cli_then_environment_then_default() {
+        let scratch = explicit_scratch();
+        let cli_root = provisioned_root(&scratch);
+        let env_root = scratch.join("env-root");
+        fs::create_dir(&env_root).expect("env root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&env_root, fs::Permissions::from_mode(0o700)).expect("env mode");
+        }
+        let env_value = env_root.clone().into_os_string();
+        let lookup = |name: &str| (name == ADMISSION_ROOT_ENV).then(|| env_value.clone());
+
+        let both = AdmissionCoordinator::select_with(Some(cli_root.as_os_str()), &lookup)
+            .expect("cli wins");
+        assert_eq!(both.root_source(), AdmissionRootSource::Cli);
+        assert_eq!(both.root(), fs::canonicalize(&cli_root).expect("canonical"));
+
+        let env_only = AdmissionCoordinator::select_with(None, &lookup).expect("environment");
+        assert_eq!(env_only.root_source(), AdmissionRootSource::Environment);
+        assert_eq!(
+            env_only.root(),
+            fs::canonicalize(&env_root).expect("canonical")
+        );
+
+        let default = AdmissionCoordinator::select_with(None, &no_env).expect("default");
+        assert_eq!(default.root_source(), AdmissionRootSource::PlatformDefault);
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[test]
+    fn default_selection_is_unchanged_when_nothing_is_explicit() {
+        let selected = AdmissionCoordinator::select_with(None, &no_env).expect("default");
+        let expected = AdmissionCoordinator::at(platform_root().expect("platform root"))
+            .expect("platform coordinator");
+        assert_eq!(selected.root(), expected.root());
+        let status = selected.empty_status();
+        assert_eq!(status.root_source, "platform_default");
+        assert_eq!(status.root, None);
+    }
+
+    #[test]
+    fn empty_explicit_values_are_errors_and_never_fall_back() {
+        let scratch = explicit_scratch();
+        let root = provisioned_root(&scratch);
+        let valid = root.clone().into_os_string();
+        let lookup_valid = |_: &str| Some(valid.clone());
+        let empty = OsString::new();
+
+        assert!(matches!(
+            AdmissionCoordinator::select_with(Some(empty.as_os_str()), &lookup_valid),
+            Err(AdmissionError::ExplicitRootEmpty(ADMISSION_ROOT_FLAG))
+        ));
+        let lookup_empty = |_: &str| Some(OsString::new());
+        assert!(matches!(
+            AdmissionCoordinator::select_with(None, &lookup_empty),
+            Err(AdmissionError::ExplicitRootEmpty(ADMISSION_ROOT_ENV))
+        ));
+        assert!(matches!(
+            AdmissionCoordinator::select_with(Some(root.as_os_str()), &lookup_empty)
+                .map(|c| c.root_source()),
+            Ok(AdmissionRootSource::Cli)
+        ));
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_root_reuses_the_existing_path_rules() {
+        let scratch = explicit_scratch();
+        let root = provisioned_root(&scratch);
+        let select = |value: &OsStr| AdmissionCoordinator::select_with(Some(value), &no_env);
+
+        assert!(matches!(
+            select(OsStr::new("relative/root")),
+            Err(AdmissionError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            select(root.join("..").join("x").as_os_str()),
+            Err(AdmissionError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            select(OsStr::new("/srv/$HOME/admission")),
+            Err(AdmissionError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            select(OsStr::new("~/admission")),
+            Err(AdmissionError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            select(std::env::temp_dir().as_os_str()),
+            Err(AdmissionError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            select(std::env::temp_dir().join("ccp-explicit-root").as_os_str()),
+            Err(AdmissionError::UnsafePath(_))
+        ));
+        let current = std::env::current_dir().expect("current directory");
+        assert!(matches!(
+            select(current.as_os_str()),
+            Err(AdmissionError::UnsafePath(_))
+        ));
+        #[cfg(unix)]
+        {
+            let link = scratch.join("link");
+            std::os::unix::fs::symlink(&root, &link).expect("symlink");
+            assert!(matches!(
+                select(link.as_os_str()),
+                Err(AdmissionError::UnsafePath(_))
+            ));
+            assert!(matches!(
+                select(link.join("nested").as_os_str()),
+                Err(AdmissionError::UnsafePath(_))
+            ));
+        }
+        assert!(select(root.as_os_str()).is_ok());
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_root_must_already_exist_as_a_directory() {
+        let scratch = explicit_scratch();
+        let missing = scratch.join("not-provisioned");
+        assert!(matches!(
+            AdmissionCoordinator::select_with(Some(missing.as_os_str()), &no_env),
+            Err(AdmissionError::ExplicitRootMissing)
+        ));
+        assert!(!missing.exists(), "selection must not create the root");
+
+        let file = scratch.join("a-file");
+        fs::write(&file, b"x").expect("file");
+        assert!(matches!(
+            AdmissionCoordinator::select_with(Some(file.as_os_str()), &no_env),
+            Err(AdmissionError::ExplicitRootNotDirectory)
+        ));
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_root_rejects_world_writable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = explicit_scratch();
+        let root = provisioned_root(&scratch);
+        for (mode, allowed) in [
+            (0o777, false),
+            (0o702, false),
+            (0o1777, false),
+            (0o770, true),
+            (0o755, true),
+        ] {
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).expect("mode");
+            let result = AdmissionCoordinator::select_with(Some(root.as_os_str()), &no_env);
+            if allowed {
+                assert!(result.is_ok(), "mode {mode:o} should be accepted");
+            } else {
+                assert!(
+                    matches!(result, Err(AdmissionError::ExplicitRootWorldWritable)),
+                    "mode {mode:o} should be rejected"
+                );
+            }
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("restore");
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_root_cannot_be_the_repository_or_inside_it() {
+        let scratch = explicit_scratch();
+        let repository = scratch.join("repository");
+        fs::create_dir(&repository).expect("repository");
+        let nested = repository.join("admission");
+        fs::create_dir(&nested).expect("nested root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&repository, &nested] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("mode");
+            }
+        }
+        for candidate in [&repository, &nested] {
+            assert!(matches!(
+                AdmissionCoordinator::select_for_with(
+                    &repository,
+                    Some(candidate.as_os_str()),
+                    &no_env
+                ),
+                Err(AdmissionError::UnsafePath(_))
+            ));
+        }
+        let outside = provisioned_root(&scratch);
+        assert!(
+            AdmissionCoordinator::select_for_with(&repository, Some(outside.as_os_str()), &no_env)
+                .is_ok()
+        );
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_root_errors_do_not_echo_the_supplied_path() {
+        let scratch = explicit_scratch();
+        let missing = scratch.join("secret-looking-name");
+        let error = AdmissionCoordinator::select_with(Some(missing.as_os_str()), &no_env)
+            .expect_err("missing root");
+        assert!(!error.to_string().contains("secret-looking-name"));
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_root_status_reports_source_and_uses_the_normal_owner_marker() {
+        let scratch = explicit_scratch();
+        let root = provisioned_root(&scratch);
+        let coordinator = AdmissionCoordinator::select_with(Some(root.as_os_str()), &no_env)
+            .expect("explicit coordinator");
+
+        let before = coordinator
+            .status()
+            .expect("status of empty provisioned root");
+        assert_eq!(before.schema_version, "2.1");
+        assert_eq!(before.root_source, "cli");
+        assert_eq!(before.root.as_deref(), coordinator.root().to_str());
+        assert!(!before.active);
+        assert!(
+            !root.join(OWNER_FILE).exists(),
+            "status must not initialise"
+        );
+
+        let guard = coordinator
+            .acquire(Duration::from_secs(5), &CancellationToken::default())
+            .expect("acquire through explicit root");
+        assert_eq!(
+            fs::read(root.join(OWNER_FILE)).expect("marker"),
+            OWNER_BYTES
+        );
+        let held = coordinator.status().expect("held status");
+        assert!(held.active);
+        drop(guard);
+        fs::remove_dir_all(scratch).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_root_with_foreign_content_is_rejected_like_any_root() {
+        let scratch = explicit_scratch();
+        let root = provisioned_root(&scratch);
+        fs::write(root.join("unrelated.txt"), b"foreign").expect("foreign file");
+        let coordinator = AdmissionCoordinator::select_with(Some(root.as_os_str()), &no_env)
+            .expect("selection only validates the directory");
+        assert!(coordinator.status().is_err());
+        assert!(
+            coordinator
+                .acquire(Duration::from_secs(1), &CancellationToken::default())
+                .is_err()
+        );
+        assert!(root.join("unrelated.txt").exists());
+        assert!(!root.join(OWNER_FILE).exists());
+        fs::remove_dir_all(scratch).expect("cleanup");
     }
 
     #[test]
