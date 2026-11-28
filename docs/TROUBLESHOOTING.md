@@ -41,8 +41,10 @@ cleanup is uncertain.
 `active` reports that the platform-wide admission slot lock was busy at the
 instant sampled. It is not a durable statement that a named process still
 exists, and the privacy-bounded status intentionally omits process inventory,
-commands, repository names, usernames, and absolute paths. Schema `2.0` now
-separates `slot_lock` from `queue_lock` and exposes an opaque owner/run ID,
+commands, repository names, usernames, and absolute paths (the one exception
+is the `root` an operator explicitly selected with `--admission-root` or
+`CCP_ADMISSION_ROOT`, reported with `root_source`; the platform default root is
+never printed). Schema `2.1` separates `slot_lock` from `queue_lock` and exposes an opaque owner/run ID,
 acquisition time, heartbeat, and lease state. These fields coordinate
 activities; they do not turn a lease into the authority that the OS lock
 already provides.

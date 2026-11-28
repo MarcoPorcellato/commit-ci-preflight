@@ -20,6 +20,7 @@ operator review of the threat model, policy, and local runtime.
 | Unsigned macOS arm64 archive for the published prerelease | `PUBLISHED_PRERELEASE` | Published source-bound archive with checksum, SBOM, notices, and `RELEASE_MANIFEST.json`; artifact signing remains unavailable |
 | Complete project `run` path on Linux x86_64 | `PENDING` | Benchmark evidence is not full runtime qualification |
 | Complete project `run` path on Windows x86_64 | `PENDING` | Benchmark evidence is not full runtime qualification |
+| Explicit shared admission root (`--admission-root`, `CCP_ADMISSION_ROOT`) on Windows | `AVAILABLE_UNQUALIFIED` | Operator-provisioned root with inheritable ACLs is implemented and compiled for Windows; cross-account contention proof and native Windows admission tests are `PENDING`; ACLs are not inspected; admission reconciliation remains unsupported on Windows |
 | Docker Desktop and other Docker-compatible engines | `COMPATIBLE_UNQUALIFIED` | Adapter contract exists; no complete platform receipt is claimed |
 | Identity-bound attestation or signing | `NOT_IMPLEMENTED` | Receipts prove integrity and policy, not producer identity |
 | Registry packages and signed release artifacts | `NOT_PUBLISHED` | Separate authorization and key-custody decisions are required |

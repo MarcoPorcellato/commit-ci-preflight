@@ -222,6 +222,49 @@ and artifact contracts. It uses the same CCP canonical JSON v1 profile
 described in `docs/RECEIPT_SPEC.md`.
 
 The digest is integrity evidence, not a signature or identity attestation.
+## Admission coordinator root
+
+Heavy commands (`run`, `benchmark`, `guard exec`) and `admission status` /
+`admission reconcile` use one admission coordinator root. It is selected in
+this order:
+
+1. `--admission-root <ABSOLUTE_PATH>`, accepted by `run`, `benchmark`,
+   `guard exec` (before `--`), `admission status` and `admission reconcile`;
+   commands that never use admission do not accept it;
+2. the `CCP_ADMISSION_ROOT` environment variable;
+3. the platform default (macOS `~/Library/Caches/commit-ci-preflight-admission`,
+   Windows `%LOCALAPPDATA%\commit-ci-preflight-admission`, otherwise
+   `$XDG_CACHE_HOME` or `~/.cache` plus `commit-ci-preflight-admission`).
+
+When neither the option nor the variable is set, behavior is unchanged: the
+default root is used and created on first admission. An empty option or
+variable value is an error, never a fallback to the next source.
+
+An explicit root is operator-provisioned shared state. It must satisfy every
+rule of the default root (absolute; no `.`/`..` components, unresolved
+variables or `~`; no symbolic-link component; not temporary; not the current
+directory or below; for `run` also not the repository or inside it) and additionally:
+
+- the directory must already exist and be a directory; CCP never creates an
+  explicit root;
+- on Unix it must not be world-writable (`mode & 0o002`);
+- on Windows no existing path component may be a reparse point (junction or
+  symbolic link).
+
+An existing empty directory is accepted and initialized on first admission
+with the normal ownership marker. A non-empty directory without a valid marker
+is rejected exactly as for the default root. CCP does not inspect Windows ACLs:
+who may use a shared root is the operator's responsibility, and files CCP
+creates inside it inherit the directory's ACLs on Windows. On Unix, CCP keeps
+its private file modes, so cross-account sharing is not provided on Unix.
+
+`admission status --json` (schema `2.1`) reports `root_source`
+(`platform_default`, `environment`, or `cli`) and `root`: the path for an
+explicit root, `null` for the platform default. Human output prints
+`Root source:` and, for an explicit root, `Root:`. See
+[the coordination runbook](COORDINATION_RUNBOOK.md#provisioning-an-explicit-shared-admission-root)
+and [ADR 0007](adr/0007-explicit-admission-root.md).
+
 ## Matrix V2 compatibility profile
 
 The `matrix-v2-legacy-v1` profile is Matrix-only compatibility for the legacy
