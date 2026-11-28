@@ -115,7 +115,11 @@ fn preview_json_is_read_only_bounded_and_status_schema_stays_frozen() {
         .unwrap();
     assert!(status.status.success());
     let object = serde_json::from_slice::<Value>(&status.stdout).unwrap();
-    assert_eq!(object.as_object().unwrap().len(), 7);
+    assert_eq!(object.as_object().unwrap().len(), 9);
+    assert_eq!(object["schema_version"], "2.1");
+    assert_eq!(object["root_source"], "platform_default");
+    assert!(object["root"].is_null());
+    assert!(!String::from_utf8_lossy(&status.stdout).contains(home.to_str().unwrap()));
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -328,5 +332,195 @@ fn reconcile_apply_shape_and_target_validation_exit_two() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    fs::remove_dir_all(home).unwrap();
+}
+
+fn provisioned_shared_root(home: &Path) -> PathBuf {
+    let root = home.join("shared-admission-root");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    root
+}
+
+fn status_json(command: &mut Command) -> Value {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn status_reports_cli_root_and_source() {
+    let home = fixture();
+    let root = provisioned_shared_root(&home);
+    let value = status_json(command(&home).args([
+        "admission",
+        "status",
+        "--json",
+        "--admission-root",
+        root.to_str().unwrap(),
+    ]));
+    assert_eq!(value["schema_version"], "2.1");
+    assert_eq!(value["root_source"], "cli");
+    assert_eq!(
+        fs::canonicalize(value["root"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&root).unwrap()
+    );
+    assert_eq!(value["active"], false);
+    assert!(
+        !admission_root(&home).exists(),
+        "the platform default must stay untouched"
+    );
+
+    let human = command(&home)
+        .args([
+            "admission",
+            "status",
+            "--admission-root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("Admission schema: 2.1"));
+    assert!(text.contains("Root source: cli"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn status_reports_environment_root_and_cli_takes_precedence() {
+    let home = fixture();
+    let env_root = provisioned_shared_root(&home);
+    let cli_root = home.join("cli-root");
+    fs::create_dir(&cli_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cli_root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let from_env = status_json(command(&home).env("CCP_ADMISSION_ROOT", &env_root).args([
+        "admission",
+        "status",
+        "--json",
+    ]));
+    assert_eq!(from_env["root_source"], "environment");
+    assert_eq!(
+        fs::canonicalize(from_env["root"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&env_root).unwrap()
+    );
+    let both = status_json(command(&home).env("CCP_ADMISSION_ROOT", &env_root).args([
+        "admission",
+        "status",
+        "--json",
+        "--admission-root",
+        cli_root.to_str().unwrap(),
+    ]));
+    assert_eq!(both["root_source"], "cli");
+    assert_eq!(
+        fs::canonicalize(both["root"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&cli_root).unwrap()
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn invalid_explicit_roots_fail_closed_without_creating_or_falling_back() {
+    let home = fixture();
+    let missing = home.join("not-provisioned");
+    let missing_run = command(&home)
+        .args(["admission", "status", "--json", "--admission-root"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_eq!(missing_run.status.code(), Some(70));
+    let stderr = String::from_utf8_lossy(&missing_run.stderr);
+    assert!(stderr.contains("does not exist"));
+    assert!(!stderr.contains(home.to_str().unwrap()));
+    assert!(!missing.exists());
+    assert!(!admission_root(&home).exists());
+
+    for (label, args, env) in [
+        ("empty flag", vec!["--admission-root", ""], None),
+        (
+            "relative flag",
+            vec!["--admission-root", "relative/root"],
+            None,
+        ),
+        ("empty env", vec![], Some("")),
+    ] {
+        let mut c = command(&home);
+        c.args(["admission", "status", "--json"]).args(&args);
+        if let Some(value) = env {
+            c.env("CCP_ADMISSION_ROOT", value);
+        }
+        let output = c.output().unwrap();
+        assert_eq!(output.status.code(), Some(70), "{label}");
+        assert!(output.stdout.is_empty(), "{label}");
+        assert!(!admission_root(&home).exists(), "{label}");
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn world_writable_explicit_root_is_rejected_by_the_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = fixture();
+    let root = provisioned_shared_root(&home);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let output = command(&home)
+        .args(["admission", "status", "--json", "--admission-root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(70));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("world-writable"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn reconcile_preview_uses_the_explicit_root() {
+    let home = fixture();
+    let root = provisioned_shared_root(&home);
+    let output = command(&home)
+        .args(["admission", "reconcile", "--json", "--admission-root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reason_category"], "completed");
+    let invalid = command(&home)
+        .args(["admission", "reconcile", "--json", "--admission-root"])
+        .arg(home.join("missing"))
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(value["reason_category"], "invalid_explicit_root");
+    assert!(!String::from_utf8_lossy(&invalid.stdout).contains(home.to_str().unwrap()));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn guard_exec_rejects_an_invalid_explicit_root_before_starting_the_child() {
+    let home = fixture();
+    let output = command(&home)
+        .args(["guard", "exec", "--admission-root"])
+        .arg(home.join("not-provisioned"))
+        .args(["--", bin(), "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(70));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("commit-ci-preflight"));
+    assert!(!home.join("not-provisioned").exists());
+    assert!(!admission_root(&home).exists());
     fs::remove_dir_all(home).unwrap();
 }

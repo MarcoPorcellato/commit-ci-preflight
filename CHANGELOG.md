@@ -7,6 +7,27 @@ Semantic Versioning after its first public release.
 
 ## [Unreleased]
 
+### Added
+
+- Added an explicit admission coordinator root: `--admission-root
+  <ABSOLUTE_PATH>` (on `run`, `benchmark`, `guard exec`, `admission status` and
+  `admission reconcile`) over `CCP_ADMISSION_ROOT` over the unchanged
+  platform default, so several accounts can admit through one operator-
+  provisioned queue (for example a Windows ProgramData directory with
+  inheritable ACLs). An explicit root must already exist, be link-free,
+  non-temporary and outside the repository, must not be world-writable on Unix
+  or traverse a reparse point on Windows, and an empty value is an error.
+  Windows cross-account behavior is not yet natively qualified, ACLs are not
+  inspected, and Unix cross-account sharing is not provided. See ADR 0007.
+
+### Changed
+
+- `admission status --json` is now schema `2.1`: it adds `root_source`
+  (`platform_default`, `environment`, `cli`) and `root` (the explicit path, or
+  `null` for the platform default). Human output prints the source.
+  `admission reconcile` reports the new bounded reason category
+  `invalid_explicit_root` for a rejected explicit root.
+
 ## [0.1.0-rc.3] - 2026-09-22
 
 ### Changed

@@ -35,7 +35,7 @@ Heavy commands use a default-on host-wide single-slot admission queue shared by
 independent repositories, worktrees, agent activities, and cache roots. Override
 the bounded wait with `--admission-timeout-seconds <seconds>` on `run` or
 `benchmark`. Inspect the bounded operational state with
-`admission status --json`; schema `2.0` distinguishes `slot_lock` from
+`admission status --json`; schema `2.1` distinguishes `slot_lock` from
 `queue_lock` and reports the slot's opaque owner/run identifier, acquisition time,
 heartbeat, and lease state. Missing, malformed, legacy, or contradictory lease
 metadata is `unknown` and remains blocking. The status explicitly warns that

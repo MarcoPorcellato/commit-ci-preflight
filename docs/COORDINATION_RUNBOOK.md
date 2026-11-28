@@ -86,11 +86,14 @@ another activity can acquire the slot immediately afterwards.
 
 ## Admission status interpretation
 
-`admission status --json` uses schema `2.0` and reports separate objects for
-`slot` and `queue_lock`:
+`admission status --json` uses schema `2.1` and reports separate objects for
+`slot` and `queue_lock`, plus `root_source` and `root` (see
+[provisioning an explicit shared root](#provisioning-an-explicit-shared-admission-root)):
 
 ```json
 {
+  "root_source": "platform_default",
+  "root": null,
   "active": true,
   "queue_count": 0,
   "slot": {
@@ -112,6 +115,9 @@ another activity can acquire the slot immediately afterwards.
 }
 ```
 
+- `root_source` is `platform_default`, `environment`, or `cli`; `root` is the
+  path of an explicit root and `null` for the platform default. Two activities
+  coordinate only if they report the same root;
 - `slot_lock` is authoritative for heavy-work ownership;
 - `queue_lock` protects queue bookkeeping and does not prove the slot is free;
 - `owner_run_id` is an opaque CCP ticket identifier, not a repository, process,
@@ -164,6 +170,40 @@ or contradictory status. Manual deletion/quarantine of coordinator state is
 unsupported. `recover status` and `recover apply` remain journal-only and do not
 reconcile admission tickets. This is trusted-local cooperation, not host or
 process identity attestation.
+
+## Provisioning an explicit shared admission root
+
+By default the root is per user, so two operating-system accounts on one host
+get two independent queues. When several accounts must admit through one queue,
+an operator provisions a shared directory and every account selects it with
+`--admission-root <ABSOLUTE_PATH>` or `CCP_ADMISSION_ROOT`
+(the option wins). CCP never creates an explicit root, rejects a missing or
+non-directory path, a world-writable directory on Unix, and a reparse point on
+Windows, and otherwise applies the same ownership-marker rules as the default
+root. Treat the root as a trust boundary: whoever can write it can disturb
+admission for everyone using it. CCP does not inspect or manage ACLs.
+
+Windows example (operator guidance, run once from an elevated prompt; adjust
+the account names; not yet natively qualified by CCP):
+
+```console
+mkdir "C:\ProgramData\commit-ci-preflight-admission"
+icacls "C:\ProgramData\commit-ci-preflight-admission" /inheritance:r
+icacls "C:\ProgramData\commit-ci-preflight-admission" /grant:r "BUILTIN\Administrators:(OI)(CI)F" "HOST\alice:(OI)(CI)M" "HOST\bob:(OI)(CI)M"
+```
+
+Each approved account then sets, for example,
+`CCP_ADMISSION_ROOT=C:\ProgramData\commit-ci-preflight-admission`, and verifies
+with `commit-ci-preflight admission status --json` that `root_source` is
+`environment` (or `cli`) and `root` is identical for both accounts. The
+inheritable `(OI)(CI)` grants make files CCP creates inside the directory
+usable by the other approved accounts; whether lock and lease files then
+behave correctly across accounts is not yet proven (see
+[the beta support matrix](BETA_SUPPORT.md)).
+
+On Unix, CCP keeps its private file modes, so sharing one root between
+different accounts is not provided by this option. Never delete or chmod
+coordinator state to force sharing.
 
 ## Activity reservation and handoff
 

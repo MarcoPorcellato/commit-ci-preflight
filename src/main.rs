@@ -21,8 +21,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -95,6 +95,48 @@ struct Cli {
     command: Option<Command>,
 }
 
+/// Explicit coordinator root for commands that use admission. It is a
+/// per-command option rather than a global one so the pinned help of commands
+/// that never use admission (`plan`, `verify`, root help) stays unchanged.
+#[derive(Debug, Default, Args)]
+struct AdmissionRootArgs {
+    /// Use an explicit, operator-provisioned admission coordinator root: the
+    /// absolute path of an existing directory. Overrides CCP_ADMISSION_ROOT
+    /// and the platform default.
+    #[arg(long = "admission-root", value_name = "ABSOLUTE_PATH")]
+    admission_root: Option<OsString>,
+}
+
+fn command_admission_root(command: &Option<Command>) -> Option<&OsString> {
+    match command.as_ref()? {
+        Command::Admission {
+            action: AdmissionCommand::Status { admission_root, .. },
+        }
+        | Command::Admission {
+            action: AdmissionCommand::Reconcile { admission_root, .. },
+        }
+        | Command::Run { admission_root, .. }
+        | Command::Benchmark { admission_root, .. } => admission_root.admission_root.as_ref(),
+        Command::Guard {
+            action: GuardCommand::Exec(args),
+        } => args.admission_root.admission_root.as_ref(),
+        _ => None,
+    }
+}
+
+static ADMISSION_ROOT_CLI: OnceLock<OsString> = OnceLock::new();
+
+fn admission_coordinator() -> Result<AdmissionCoordinator, AdmissionError> {
+    AdmissionCoordinator::select(ADMISSION_ROOT_CLI.get().map(OsString::as_os_str))
+}
+
+fn admission_coordinator_for(repository: &Path) -> Result<AdmissionCoordinator, AdmissionError> {
+    AdmissionCoordinator::select_for(
+        repository,
+        ADMISSION_ROOT_CLI.get().map(OsString::as_os_str),
+    )
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Inspect the host-wide heavy-command admission queue.
@@ -164,6 +206,8 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_QUEUE_TIMEOUT.as_secs())]
         admission_timeout_seconds: u64,
         #[command(flatten)]
+        admission_root: AdmissionRootArgs,
+        #[command(flatten)]
         matrix_plan_profile: MatrixPlanProfileArgs,
     },
     /// Independently verify receipt integrity and repository policy.
@@ -210,6 +254,8 @@ enum Command {
         /// Maximum time to wait for the host-wide heavy-command slot.
         #[arg(long, default_value_t = DEFAULT_QUEUE_TIMEOUT.as_secs())]
         admission_timeout_seconds: u64,
+        #[command(flatten)]
+        admission_root: AdmissionRootArgs,
     },
     /// Independently verify a benchmark receipt and its expected native platform.
     VerifyBenchmark {
@@ -271,6 +317,8 @@ enum GuardCommand {
 
 #[derive(Debug, Args)]
 struct GuardExecArgs {
+    #[command(flatten)]
+    admission_root: AdmissionRootArgs,
     /// Maximum time to wait for the admission slot in seconds, capped at 24 hours.
     #[arg(long, default_value_t = GUARD_EXEC_DEFAULT_TIMEOUT.as_secs())]
     admission_timeout_seconds: u64,
@@ -474,6 +522,8 @@ enum AdmissionCommand {
         /// Maximum time to wait for a consistent status snapshot.
         #[arg(long, default_value_t = DEFAULT_STATUS_TIMEOUT.as_secs())]
         timeout_seconds: u64,
+        #[command(flatten)]
+        admission_root: AdmissionRootArgs,
     },
     /// Preview or apply explicit admission-ticket reconciliation.
     Reconcile {
@@ -489,11 +539,16 @@ enum AdmissionCommand {
         /// Maximum time to wait for reconciliation locks.
         #[arg(long, default_value_t = DEFAULT_STATUS_TIMEOUT.as_secs())]
         timeout_seconds: u64,
+        #[command(flatten)]
+        admission_root: AdmissionRootArgs,
     },
 }
 
 fn main() {
     let cli = Cli::parse();
+    if let Some(root) = command_admission_root(&cli.command) {
+        let _ = ADMISSION_ROOT_CLI.set(root.clone());
+    }
     let result = match cli.command {
         Some(Command::Admission { action }) => run_admission_command(action),
         Some(Command::Resource { action }) => run_resource_command(action),
@@ -525,6 +580,7 @@ fn main() {
             generation,
             json,
             admission_timeout_seconds,
+            admission_root: _,
             matrix_plan_profile,
         }) => print_run(
             &config,
@@ -556,6 +612,7 @@ fn main() {
             output,
             json,
             admission_timeout_seconds,
+            admission_root: _,
         }) => print_benchmark(
             &commit,
             runtime_config.as_deref(),
@@ -609,7 +666,7 @@ fn print_benchmark(
     let runtime_probe = runtime_config
         .map(|path| collect_runtime_probe(path, &cancellation, supervisor.as_ref()))
         .transpose()?;
-    let admission = AdmissionCoordinator::platform().map_err(CliError::Admission)?;
+    let admission = admission_coordinator().map_err(CliError::Admission)?;
     let guard = admission
         .acquire(
             Duration::from_secs(admission_timeout_seconds),
@@ -1138,8 +1195,7 @@ fn print_run(
         lifecycle.fail(RunFailureKindV1::PreparationFailed)?;
         return Err(CliError::RunJournal(error));
     }
-    let admission =
-        AdmissionCoordinator::platform_for(&location.repository).map_err(CliError::Admission)?;
+    let admission = admission_coordinator_for(&location.repository).map_err(CliError::Admission)?;
     let guard = acquire_admission_with_journal(
         &mut lifecycle,
         |lifecycle| match admission.acquire(
@@ -1401,8 +1457,7 @@ fn print_matrix_run(
         return Err(CliError::RunJournal(error));
     }
     let source_snapshot = RefCell::new(source_snapshot);
-    let admission =
-        AdmissionCoordinator::platform_for(&location.repository).map_err(CliError::Admission)?;
+    let admission = admission_coordinator_for(&location.repository).map_err(CliError::Admission)?;
     let completion_barrier = RefCell::new(None);
     let outcome = orchestrate_matrix_terminal_lifecycle(MatrixTerminalLifecyclePorts {
         validate_before_admission: || {
@@ -2010,9 +2065,10 @@ fn run_admission_command(action: AdmissionCommand) -> Result<(), CliError> {
         AdmissionCommand::Status {
             json,
             timeout_seconds,
+            admission_root: _,
         } => {
             let cancellation = CancellationToken::default();
-            let status = AdmissionCoordinator::platform()
+            let status = admission_coordinator()
                 .map_err(CliError::Admission)?
                 .status_with_timeout(Duration::from_secs(timeout_seconds), &cancellation)
                 .map_err(CliError::Admission)?;
@@ -2023,6 +2079,10 @@ fn run_admission_command(action: AdmissionCommand) -> Result<(), CliError> {
                 );
             } else {
                 println!("Admission schema: {ADMISSION_STATUS_SCHEMA_VERSION}");
+                println!("Root source: {}", status.root_source);
+                if let Some(root) = &status.root {
+                    println!("Root: {root}");
+                }
                 println!("Active: {}", status.active);
                 println!("Queued: {}", status.queue_count);
                 println!("Slot lock: {}", status.slot.state);
@@ -2041,6 +2101,7 @@ fn run_admission_command(action: AdmissionCommand) -> Result<(), CliError> {
             ticket_ids,
             json,
             timeout_seconds,
+            admission_root: _,
         } => {
             if !apply && !ticket_ids.is_empty() {
                 return Err(CliError::usage(CliMessageError(
@@ -2086,7 +2147,7 @@ fn run_admission_command(action: AdmissionCommand) -> Result<(), CliError> {
             } else {
                 AdmissionReconciliationCliModeV1::Preview
             };
-            let coordinator = match AdmissionCoordinator::platform() {
+            let coordinator = match admission_coordinator() {
                 Ok(coordinator) => coordinator,
                 Err(error) => {
                     return render_reconciliation_error(
@@ -2243,6 +2304,14 @@ fn bounded_reconciliation_admission_error(
         }
         AdmissionError::UnsafePath(_) => (
             "unsafe_platform_path",
+            AdmissionReconciliationCliExit::Blocked,
+        ),
+        AdmissionError::ExplicitRootEmpty(_)
+        | AdmissionError::ExplicitRootMissing
+        | AdmissionError::ExplicitRootNotDirectory
+        | AdmissionError::ExplicitRootWorldWritable
+        | AdmissionError::ExplicitRootReparsePoint => (
+            "invalid_explicit_root",
             AdmissionReconciliationCliExit::Blocked,
         ),
         AdmissionError::UnsafeLayout(_) => {
@@ -2614,7 +2683,7 @@ impl GuardExecSession {
         cancellation: &CancellationToken,
         admission_timeout: Duration,
     ) -> Result<Self, CliError> {
-        let admission = AdmissionCoordinator::platform().map_err(CliError::Admission)?;
+        let admission = admission_coordinator().map_err(CliError::Admission)?;
         let guard = admission
             .acquire(admission_timeout, cancellation)
             .map_err(CliError::Admission)?;
@@ -4555,6 +4624,7 @@ timeout_seconds = 60
 
     fn guard_exec_args() -> GuardExecArgs {
         GuardExecArgs {
+            admission_root: super::AdmissionRootArgs::default(),
             admission_timeout_seconds: 1,
             timeout_seconds: 1,
             resource_profile: super::DEFAULT_RESOURCE_PROFILE.to_owned(),
