@@ -7,6 +7,12 @@ Semantic Versioning after its first public release.
 
 ## [Unreleased]
 
+### Fixed
+
+- Serialize admission lease heartbeat updates with status reads so a live
+  atomic replacement cannot be mistaken for a malformed lease. Abandoned
+  staging files and malformed lease metadata still fail closed.
+
 ## [0.1.0-rc.3] - 2026-09-22
 
 ### Changed

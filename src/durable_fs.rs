@@ -18,6 +18,35 @@ use std::sync::{Arc, atomic::AtomicUsize};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(all(test, unix))]
+type ReplacePause = (
+    std::sync::mpsc::SyncSender<PathBuf>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+#[cfg(all(test, unix))]
+static REPLACE_PAUSES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, ReplacePause>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(test, unix))]
+pub(crate) fn pause_next_replace(
+    path: PathBuf,
+) -> (
+    std::sync::mpsc::Receiver<PathBuf>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (created, observed) = std::sync::mpsc::sync_channel(0);
+    let (resume, paused) = std::sync::mpsc::sync_channel(0);
+    assert!(
+        REPLACE_PAUSES
+            .lock()
+            .unwrap()
+            .insert(path, (created, paused))
+            .is_none()
+    );
+    (observed, resume)
+}
+
 #[derive(Debug)]
 pub enum DurableFsError {
     Io(io::Error),
@@ -122,6 +151,14 @@ impl DurableFileSystem {
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
+            #[cfg(all(test, unix))]
+            {
+                let pause = REPLACE_PAUSES.lock().unwrap().remove(path);
+                if let Some((created, resume)) = pause {
+                    let _ = created.send(temporary.clone());
+                    let _ = resume.recv();
+                }
+            }
             self.checkpoint()?;
             file.write_all(bytes)?;
             self.checkpoint()?;
