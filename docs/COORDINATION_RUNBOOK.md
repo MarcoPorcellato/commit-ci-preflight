@@ -129,6 +129,11 @@ files, lease files, counters, ownership markers, or the admission root. CCP may
 reclaim a ticket only when its ticket OS lock is demonstrably unlocked and its
 valid lease is definitely expired. Manual quarantine is unsupported.
 
+When adopting a build with serialized lease heartbeats, wait for guards from
+v0.1.0-rc.3 or earlier to release the slot before starting a new guard. A
+running old guard can still write lease heartbeats without the queue lock.
+Unexpected files in the lease directory continue to block status checks.
+
 ### Planned agent continuation safety boundary
 
 The owner-approved agent continuation mode is opt-in. The opt-in agent

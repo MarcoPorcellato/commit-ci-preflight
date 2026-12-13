@@ -190,17 +190,32 @@ struct TicketInfo {
 #[derive(Debug)]
 struct HeartbeatHandle {
     stop: Option<Sender<()>>,
+    cancellation: CancellationToken,
     join: Option<thread::JoinHandle<()>>,
 }
 
 impl HeartbeatHandle {
-    fn start(path: PathBuf, owner_run_id: String) -> Self {
+    fn start(coordinator: AdmissionCoordinator, path: PathBuf, owner_run_id: String) -> Self {
         let (stop, thread_stop) = mpsc::channel();
+        let cancellation = CancellationToken::default();
+        let thread_cancellation = cancellation.clone();
         let join = thread::spawn(move || {
             loop {
                 match thread_stop.recv_timeout(HEARTBEAT_INTERVAL) {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {}
+                }
+                // Keep the staging file invisible to queue-locked status readers
+                // for the entire atomic replacement, including error cleanup.
+                let deadline = AdmissionDeadline::from_timeout(DEFAULT_STATUS_TIMEOUT)
+                    .expect("default status timeout is representable");
+                let _queue = match coordinator.lock_queue_until(&deadline, &thread_cancellation) {
+                    Ok(queue) => queue,
+                    Err(AdmissionError::Timeout) => continue,
+                    Err(_) => break,
+                };
+                if thread_cancellation.is_cancelled() {
+                    break;
                 }
                 let Ok(mut lease) = read_lease(&path) else {
                     break;
@@ -219,11 +234,13 @@ impl HeartbeatHandle {
         });
         Self {
             stop: Some(stop),
+            cancellation,
             join: Some(join),
         }
     }
 
     fn stop(&mut self) {
+        self.cancellation.cancel();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -582,8 +599,9 @@ impl AdmissionCoordinator {
                     .lease_path
                     .take()
                     .expect("reservation lease path is present");
-                let heartbeat = HeartbeatHandle::start(lease_path.clone(), ticket_id.to_owned());
                 unlock(&mut queue)?;
+                let heartbeat =
+                    HeartbeatHandle::start(self.clone(), lease_path, ticket_id.to_owned());
                 return Ok(AdmissionGuard {
                     coordinator: self.clone(),
                     ticket_path: reservation
@@ -2021,6 +2039,11 @@ impl AdmissionGuard {
     }
 
     fn release_inner(&mut self) -> Result<(), AdmissionError> {
+        // The heartbeat may be waiting for queue.lock. Cancel and join it
+        // before taking that lock for lease and slot cleanup.
+        if let Some(mut heartbeat) = self.heartbeat.take() {
+            heartbeat.stop();
+        }
         let cancellation = CancellationToken::default();
         let deadline = AdmissionDeadline::from_timeout(DEFAULT_STATUS_TIMEOUT)
             .expect("default status timeout is representable");
@@ -2032,9 +2055,6 @@ impl AdmissionGuard {
             &cancellation,
         )?;
         let mut cleanup_error = None;
-        if let Some(mut heartbeat) = self.heartbeat.take() {
-            heartbeat.stop();
-        }
         if let Err(error) = self.coordinator.remove_lease(&self.ticket_id) {
             keep_first_error(&mut cleanup_error, error);
         }
@@ -4624,6 +4644,105 @@ mod tests {
         ));
         holder.finish();
         fs::remove_dir_all(coordinator.root()).expect("remove test coordinator");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_serializes_with_an_in_flight_lease_heartbeat() {
+        let coordinator = coordinator("heartbeat-status");
+        let cancellation = CancellationToken::default();
+        let guard = coordinator
+            .acquire(Duration::from_secs(2), &cancellation)
+            .unwrap();
+        let ticket = guard.ticket_id().to_owned();
+        let initial = coordinator.status().unwrap().slot.heartbeat_at_unix_seconds;
+        let (created, resume) =
+            crate::durable_fs::pause_next_replace(coordinator.lease_path(&ticket));
+        let staging = created
+            .recv_timeout(HEARTBEAT_INTERVAL + Duration::from_secs(2))
+            .unwrap();
+
+        // The atomic writer is paused after creating the temporary file. The
+        // reader must time out on the queue lock without inspecting that file.
+        let result = coordinator.status_with_timeout(Duration::from_millis(100), &cancellation);
+        resume.send(()).unwrap();
+        assert!(matches!(result, Err(AdmissionError::Timeout)), "{result:?}");
+        let status = coordinator.status().unwrap();
+        assert!(!staging.exists());
+        assert_eq!(status.slot.owner_run_id.as_deref(), Some(ticket.as_str()));
+        assert!(status.slot.heartbeat_at_unix_seconds > initial);
+
+        guard.release().unwrap();
+        assert_eq!(coordinator.status().unwrap().slot.state, "free");
+        let next = coordinator
+            .acquire(Duration::from_secs(2), &cancellation)
+            .unwrap();
+        assert_ne!(next.ticket_id(), ticket);
+        next.release().unwrap();
+        fs::remove_dir_all(coordinator.root()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_joins_a_heartbeat_already_replacing_the_lease() {
+        let coordinator = coordinator("heartbeat-release");
+        let cancellation = CancellationToken::default();
+        let guard = coordinator
+            .acquire(Duration::from_secs(2), &cancellation)
+            .unwrap();
+        let ticket = guard.ticket_id().to_owned();
+        let lease = coordinator.lease_path(&ticket);
+        let (created, resume) = crate::durable_fs::pause_next_replace(lease.clone());
+        let staging = created
+            .recv_timeout(HEARTBEAT_INTERVAL + Duration::from_secs(2))
+            .unwrap();
+
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (done_tx, done_rx) = mpsc::channel();
+        let releaser = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx.send(guard.release()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early = done_rx.recv_timeout(Duration::from_millis(100));
+        resume.send(()).unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        releaser.join().unwrap();
+
+        assert!(!lease.exists());
+        assert!(!staging.exists());
+        let status = coordinator.status().unwrap();
+        assert_eq!(status.slot.state, "free");
+        assert_eq!(status.slot.lease_state, "absent");
+        let next = coordinator
+            .acquire(Duration::from_secs(2), &cancellation)
+            .unwrap();
+        assert_ne!(next.ticket_id(), ticket);
+        next.release().unwrap();
+        fs::remove_dir_all(coordinator.root()).unwrap();
+    }
+
+    #[test]
+    fn status_leaves_abandoned_lease_staging_fail_closed() {
+        let coordinator = coordinator("heartbeat-abandoned-staging");
+        let guard = coordinator
+            .acquire(Duration::from_secs(2), &CancellationToken::default())
+            .unwrap();
+        let staging = coordinator
+            .root()
+            .join(LEASES_DIR)
+            .join(".ccp-durable-tmp-999-1");
+        fs::write(&staging, b"abandoned").unwrap();
+        assert!(
+            matches!(coordinator.status(), Err(AdmissionError::MalformedLease(path)) if path == staging)
+        );
+        assert_eq!(fs::read(&staging).unwrap(), b"abandoned");
+        guard.release().unwrap();
+        fs::remove_dir_all(coordinator.root()).unwrap();
     }
 
     #[test]
