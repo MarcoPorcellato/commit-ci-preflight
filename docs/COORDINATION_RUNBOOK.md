@@ -241,6 +241,18 @@ An evidence branch belongs to the source SHA, not to the activity that produced
 it. Do not force-push it or reuse a receipt after changing source, policy,
 image, configuration, or required checks.
 
+## Heartbeat publication and status
+
+Heartbeat replacement holds the queue lock from the ownership check through
+atomic publication. A concurrent status reader waits under its existing deadline.
+Release can stop a heartbeat waiting on that lock without first unlocking the
+queue. No new state paths, marker formats or permissions are required.
+
+An unexpected temporary entry in the lease directory after the queue lock is
+acquired still blocks inspection. Preserve the evidence and stop. A heartbeat
+synchronization fix cannot identify or repair an existing abandoned file. Do
+not remove it or run a second coordinator with a different admission root.
+
 ## Safe recovery matrix
 
 | Observation | Safe action | Forbidden shortcut |

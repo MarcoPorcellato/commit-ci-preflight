@@ -16,6 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::{Arc, atomic::AtomicUsize};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_TEMP_CREATE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
@@ -122,6 +128,10 @@ impl DurableFileSystem {
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
+            #[cfg(test)]
+            if let Some(pause) = AFTER_TEMP_CREATE.take() {
+                pause();
+            }
             self.checkpoint()?;
             file.write_all(bytes)?;
             self.checkpoint()?;
